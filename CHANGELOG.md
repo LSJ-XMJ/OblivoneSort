@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.0.0 — 2026-12-26
+
+- Compute monotone candidate positions and correct them with one reusable
+  cursor table. Alternate input and scratch slices between levels.
+- Add exact placement for compact key ranges and a direct path for one-to-one
+  projections. Preserve entire records and floating-point bit patterns.
+- Add bounded sample anchors, a two-piece projection for widely separated
+  clusters and safe key mapping for exceptional floating-point spans.
+- Add `slot_load` and `sample_size` at the end of `options`. The default
+  top-level cutoff is now 96. Recompile all translation units together.
+- Correct parallel ordering for arbitrary projections of numeric values and
+  input blocks starting with NaNs. Reuse a single element buffer in the
+  installed parallel API. Keep the advanced scheduler source-only.
+- Exercise real parallel workloads, check payloads and exceptional values,
+  and add position diagnostics, paired benchmarks and installed-package tests.
+
 ## v2.0.1 — 2026-10-31
 
 ### Fixed

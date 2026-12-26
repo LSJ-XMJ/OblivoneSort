@@ -32,19 +32,16 @@ public:
         n_ = threads ? threads : std::thread::hardware_concurrency();
         if (n_ == 0) n_ = 1;
         workers_.reserve(n_);
-        for (unsigned i = 0; i < n_; ++i) {
-            workers_.emplace_back([this] { worker_loop(); });
+        try {
+            for (unsigned i = 0; i < n_; ++i)
+                workers_.emplace_back([this] { worker_loop(); });
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 
-    ~thread_pool() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-        }
-        work_cv_.notify_all();
-        for (auto& worker : workers_) worker.join();
-    }
+    ~thread_pool() { shutdown(); }
 
     thread_pool(const thread_pool&) = delete;
     thread_pool& operator=(const thread_pool&) = delete;
@@ -85,6 +82,15 @@ public:
     }
 
 private:
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        work_cv_.notify_all();
+        for (auto& worker : workers_) worker.join();
+    }
+
     struct phase {
         std::function<void(unsigned)> fn;
         unsigned total = 0;
@@ -149,7 +155,7 @@ struct parallel_options {
     // sort each coarse block with local_bucket_limit.
     std::size_t coarse_buckets = 0;
     std::size_t local_bucket_limit = 0;
-    // 0 = n * sizeof(T).
+    // Optional bound on parallel group work. All groups reuse buffer slices.
     std::size_t scratch_budget = 0;
     // Optional persistent pool; empty means a temporary pool per call.
     thread_pool* pool = nullptr;
@@ -181,280 +187,159 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
     }
     if (!detail::prepare(data, n, key, less, opt, fallback)) return;
 
+    std::size_t slots = popt.coarse_buckets
+        ? popt.coarse_buckets : detail::automatic_coarse_buckets(n);
+    if (popt.max_buckets) slots = (std::min)(slots, popt.max_buckets);
+    slots = (std::min)(n, slots);
+    if (opt.max_depth <= 0 || slots < 2) {
+        fallback(data, data + n, less);
+        return;
+    }
     std::unique_ptr<thread_pool> local_pool;
     thread_pool* pool = popt.pool;
     if (!pool) {
         local_pool = std::make_unique<thread_pool>(threads);
         pool = local_pool.get();
-        threads = pool->size();
     }
 
-    std::vector<std::uint64_t> minima(threads);
-    std::vector<std::uint64_t> maxima(threads);
-    std::vector<T> value_minima;
-    std::vector<T> value_maxima;
-    std::vector<unsigned char> value_nan(threads, 0);
-    if constexpr (std::is_arithmetic<T>::value) {
-        value_minima.resize(threads);
-        value_maxima.resize(threads);
+    const auto boundary = [=](unsigned t) {
+        return static_cast<std::size_t>(static_cast<std::uint64_t>(n) * t / threads);
+    };
+    auto p = detail::value_projection<T, KeyFn>(data, n, slots, opt.sample_size);
+    if (!p.values.enabled) {
+        std::vector<detail::key_bounds> bounds(threads);
+        pool->run(threads, [&](unsigned t) {
+            const auto lo = boundary(t);
+            bounds[t] = detail::measure_keys(data + lo, boundary(t + 1) - lo, key);
+        });
+        auto range = bounds[0];
+        for (const auto& block : bounds) {
+            range.lo = (std::min)(range.lo, block.lo);
+            range.hi = (std::max)(range.hi, block.hi);
+        }
+        p = detail::key_projection(range, n, slots, slots);
+        if (p.constant) return;
+        slots = p.slots;
     }
 
+    std::unique_ptr<T[]> buffer;
+    std::unique_ptr<std::uint16_t[]> cache;
+    if (opt.cache_bucket_index && slots <= 65536 &&
+        !(p.exact && std::is_integral<T>::value && std::is_same<KeyFn, detail::native_key>::value))
+        cache.reset(new std::uint16_t[n]);
+    std::vector<std::vector<std::uint32_t>> rows(
+        threads, std::vector<std::uint32_t>(slots, 0));
     pool->run(threads, [&](unsigned t) {
-        const std::size_t lo = n * t / threads;
-        const std::size_t hi = n * (t + 1) / threads;
-        std::uint64_t mn = key(data[lo]);
-        std::uint64_t mx = mn;
-        if constexpr (std::is_arithmetic<T>::value) {
-            bool nan = false;
-            if constexpr (std::is_floating_point<T>::value) {
-                // 首元素可能是 NaN：跳过它，从第一个非 NaN 元素起统计值域，
-                // 否则 vmn/vmx 被 NaN 污染，整个数组会退回 key 分桶。
-                std::size_t first = lo;
-                while (first < hi && std::isnan(data[first])) {
-                    nan = true;
-                    ++first;
+        const auto lo = boundary(t), hi = boundary(t + 1);
+        auto* row = rows[t].data();
+        detail::with_index<T>(p, key, [&](auto index) {
+            if (cache) {
+                for (auto i = lo; i < hi; ++i) {
+                    const auto b = index(data[i]);
+                    cache[i] = static_cast<std::uint16_t>(b);
+                    ++row[b];
                 }
-                if (first < hi) {
-                    T vmn = data[first];
-                    T vmx = vmn;
-                    for (std::size_t i = first + 1; i < hi; ++i) {
-                        const std::uint64_t k = key(data[i]);
-                        if (k < mn) mn = k;
-                        if (k > mx) mx = k;
-                        if (std::isnan(data[i])) {
-                            nan = true;
-                        } else {
-                            vmn = (std::min)(vmn, data[i]);
-                            vmx = (std::max)(vmx, data[i]);
-                        }
+            } else {
+                for (auto i = lo; i < hi; ++i) ++row[index(data[i])];
+            }
+        });
+    });
+
+    if constexpr (std::is_same<KeyFn, detail::native_key>::value && std::is_integral<T>::value) {
+        if (p.exact) {
+            auto& ends = rows.front();
+            std::uint32_t total = 0;
+            for (std::size_t b = 0; b < slots; ++b) {
+                for (const auto& row : rows) total += row[b];
+                ends[b] = total;
+            }
+            pool->run(threads, [&](unsigned t) {
+                auto i = boundary(t);
+                const auto hi = boundary(t + 1);
+                auto it = std::upper_bound(ends.begin(), ends.end(), i);
+                while (i < hi) {
+                    const std::size_t end = (std::min)(hi, static_cast<std::size_t>(*it));
+                    if (i < end) {
+                        const auto pos = static_cast<std::size_t>(it - ends.begin());
+                        std::fill(data + i, data + end, detail::integer_at<T>(p.minimum + pos));
                     }
-                    value_minima[t] = vmn;
-                    value_maxima[t] = vmx;
-                } else {
-                    // 本块全是 NaN：值域无效，靠 nan 标记禁用 value map。
-                    value_minima[t] = T(0);
-                    value_maxima[t] = T(0);
+                    i = end;
+                    ++it;
                 }
-                value_nan[t] = nan ? 1 : 0;
-            } else {
-                T vmn = data[lo];
-                T vmx = vmn;
-                for (std::size_t i = lo + 1; i < hi; ++i) {
-                    vmn = (std::min)(vmn, data[i]);
-                    vmx = (std::max)(vmx, data[i]);
-                    const std::uint64_t k = key(data[i]);
-                    if (k < mn) mn = k;
-                    if (k > mx) mx = k;
-                }
-                value_minima[t] = vmn;
-                value_maxima[t] = vmx;
-                value_nan[t] = 0;
-            }
-        } else {
-            for (std::size_t i = lo + 1; i < hi; ++i) {
-                const std::uint64_t k = key(data[i]);
-                if (k < mn) mn = k;
-                if (k > mx) mx = k;
-            }
-        }
-        minima[t] = mn;
-        maxima[t] = mx;
-    });
-
-    std::uint64_t minimum = minima[0];
-    std::uint64_t maximum = maxima[0];
-    for (unsigned t = 1; t < threads; ++t) {
-        minimum = (std::min)(minimum, minima[t]);
-        maximum = (std::max)(maximum, maxima[t]);
-    }
-    if (minimum == maximum) return;
-
-    detail::value_bucket_map value_map;
-    if constexpr (std::is_arithmetic<T>::value) {
-        T vmin = value_minima[0];
-        T vmax = value_maxima[0];
-        bool nan = value_nan[0] != 0;
-        for (unsigned t = 1; t < threads; ++t) {
-            nan = nan || value_nan[t] != 0;
-            vmin = (std::min)(vmin, value_minima[t]);
-            vmax = (std::max)(vmax, value_maxima[t]);
-        }
-        if (!nan) {
-            const std::size_t coarse =
-                popt.coarse_buckets
-                    ? popt.coarse_buckets
-                    : detail::automatic_coarse_buckets(n);
-            std::size_t coarse_count =
-                (std::max)(std::size_t(1), (std::min)(n, coarse));
-            // max_buckets 同时限制粗桶数：用最终桶数构造映射，
-            // 避免 scale 按旧桶数计算导致整段值域挤进末尾桶。
-            if (popt.max_buckets) {
-                coarse_count = (std::min)(coarse_count, popt.max_buckets);
-            }
-            value_map = detail::make_value_bucket_map(
-                static_cast<double>(vmin), static_cast<double>(vmax),
-                coarse_count);
+            });
+            return;
         }
     }
 
-    std::size_t buckets = value_map.enabled
-                              ? value_map.buckets
-                              : (opt.bucket_limit ? opt.bucket_limit : 1);
-    if (popt.max_buckets) buckets = (std::min)(buckets, popt.max_buckets);
-    buckets = (std::max)(std::size_t(1), buckets);
-    value_map.buckets = buckets;
-
-    const std::size_t local_limit =
-        popt.local_bucket_limit
-            ? popt.local_bucket_limit
-            : detail::automatic_local_buckets(n);
-
-    const double key_span = static_cast<double>(maximum - minimum);
-    const double key_scale = static_cast<double>(buckets) / key_span;
-    auto bucket_of = [&](const T& value) -> std::size_t {
-        if constexpr (std::is_arithmetic<T>::value) {
-            if (value_map.enabled) {
-                return value_map.index(static_cast<double>(value));
-            }
-        }
-        const std::uint64_t k = key(value);
-        if (k <= minimum) return 0;
-        if (k >= maximum) return buckets - 1;
-        const std::size_t b =
-            static_cast<std::size_t>(static_cast<double>(k - minimum) *
-                                     key_scale);
-        return b >= buckets ? buckets - 1 : b;
-    };
-
-    const bool use_cache =
-        !value_map.enabled && opt.cache_bucket_index && buckets <= 65536;
-    std::vector<std::uint16_t> cache;
-    if (use_cache) cache.resize(n);
-
-    std::vector<std::vector<std::uint32_t>> local(
-        threads, std::vector<std::uint32_t>(buckets, 0));
-    pool->run(threads, [&](unsigned t) {
-        const std::size_t lo = n * t / threads;
-        const std::size_t hi = n * (t + 1) / threads;
-        auto& counts = local[t];
-        if (use_cache) {
-            for (std::size_t i = lo; i < hi; ++i) {
-                const std::size_t b = bucket_of(data[i]);
-                cache[i] = static_cast<std::uint16_t>(b);
-                ++counts[b];
-            }
-        } else {
-            for (std::size_t i = lo; i < hi; ++i) {
-                ++counts[bucket_of(data[i])];
-            }
-        }
-    });
-
-    std::vector<std::uint32_t> total(buckets, 0);
-    for (unsigned t = 0; t < threads; ++t) {
-        for (std::size_t b = 0; b < buckets; ++b) total[b] += local[t][b];
-    }
-
-    std::vector<std::uint32_t> start(buckets, 0);
-    std::vector<std::uint32_t> finish(buckets, 0);
+    // Lexicographic prefix over (position, input block). Each block owns
+    // disjoint destinations and reuses its count row as scatter cursors.
     std::uint32_t sum = 0;
-    std::size_t largest_group = 0;
-    for (std::size_t b = 0; b < buckets; ++b) {
-        start[b] = sum;
-        sum += total[b];
-        finish[b] = sum;
-        if (total[b] > largest_group) {
-            largest_group = static_cast<std::size_t>(total[b]);
+    std::size_t largest = 0;
+    for (std::size_t b = 0; b < slots; ++b) {
+        const auto start = sum;
+        for (auto& row : rows) {
+            const auto count = row[b];
+            row[b] = sum;
+            sum += count;
         }
+        largest = (std::max)(largest, static_cast<std::size_t>(sum - start));
     }
-
-    std::vector<std::vector<std::uint32_t>> offsets(
-        threads, std::vector<std::uint32_t>(buckets, 0));
-    std::vector<std::uint32_t> cursor = start;
-    for (unsigned t = 0; t < threads; ++t) {
-        for (std::size_t b = 0; b < buckets; ++b) {
-            offsets[t][b] = cursor[b];
-            cursor[b] += local[t][b];
-        }
+    if (largest == n) {
+        fallback(data, data + n, less);
+        return;
     }
-    local.clear();
-    local.shrink_to_fit();
-
-    std::vector<T> buffer(n);
+    buffer.reset(new T[n]);
     pool->run(threads, [&](unsigned t) {
-        const std::size_t lo = n * t / threads;
-        const std::size_t hi = n * (t + 1) / threads;
-        auto& off = offsets[t];
-        if (use_cache) {
-            for (std::size_t i = lo; i < hi; ++i) {
-                const std::size_t b = cache[i];
-                buffer[off[b]++] = data[i];
-            }
+        const auto lo = boundary(t), hi = boundary(t + 1);
+        auto* row = rows[t].data();
+        if (cache) {
+            for (auto i = lo; i < hi; ++i) buffer[row[cache[i]]++] = data[i];
         } else {
-            for (std::size_t i = lo; i < hi; ++i) {
-                const std::size_t b = bucket_of(data[i]);
-                buffer[off[b]++] = data[i];
-            }
+            detail::with_index<T>(p, key, [&](auto index) {
+                for (auto i = lo; i < hi; ++i) buffer[row[index(data[i])]++] = data[i];
+            });
         }
     });
-
-    pool->run(threads, [&](unsigned t) {
-        const std::size_t lo = n * t / threads;
-        const std::size_t hi = n * (t + 1) / threads;
-        std::copy(buffer.begin() + static_cast<std::ptrdiff_t>(lo),
-                  buffer.begin() + static_cast<std::ptrdiff_t>(hi), data + lo);
-    });
-
-    oblivone::options group_opt = opt;
-    if (value_map.enabled) {
-        group_opt.bucket_limit = local_limit;
+    if (p.exact || largest == 1) {
+        pool->run(threads, [&](unsigned t) {
+            const auto lo = boundary(t);
+            std::copy(buffer.get() + lo, buffer.get() + boundary(t + 1), data + lo);
+        });
+        return;
     }
-
-    auto sort_group = [&](std::size_t b, std::vector<T>& scratch) {
-        const std::size_t len =
-            static_cast<std::size_t>(finish[b] - start[b]);
-        if (len < 2) return;
-        T* group = data + start[b];
+    // The last row holds all exclusive group ends, even for empty groups.
+    const auto& ends = rows.back();
+    auto group_opt = opt;
+    group_opt.bucket_limit = popt.local_bucket_limit
+        ? popt.local_bucket_limit : (std::min)(opt.bucket_limit, detail::automatic_local_buckets(n));
+    auto group = [&](std::size_t b) {
+        const std::size_t lo = b ? ends[b - 1] : 0;
+        const std::size_t len = ends[b] - lo;
+        if (!len) return;
+        T* src = buffer.get() + lo;
         if (len < opt.leaf_sort) {
-            if (len == 2) {
-                detail::sort2_less(group, less);
-            } else if (len == 3) {
-                detail::sort3_less(group, less);
-            } else {
-                detail::budgeted_insertion(group, len, less, len * len);
-            }
-        } else if (len < opt.small_sort) {
-            fallback(group, group + len, less);
+            detail::finish_small(src, len, less);
+            std::copy_n(src, len, data + lo);
         } else {
-            detail::sort_range(group, len, 1, key, less, fallback, group_opt,
-                               scratch);
+            detail::rank_range(src, data + lo, true, len, 1, key, less, fallback,
+                               group_opt, cache ? cache.get() + lo : nullptr);
         }
     };
 
-    std::size_t group_threads = threads;
-    if (largest_group > 0) {
-        const std::size_t budget =
-            popt.scratch_budget ? popt.scratch_budget : n * sizeof(T);
-        const std::size_t fit = budget / (largest_group * sizeof(T));
-        if (fit < group_threads) {
-            group_threads = fit ? static_cast<unsigned>(fit) : 1;
-        }
+    unsigned workers = threads;
+    if (popt.scratch_budget) {
+        const auto fit = popt.scratch_budget / sizeof(T) / largest;
+        if (fit < workers) workers = fit ? static_cast<unsigned>(fit) : 1;
     }
-
-    if (group_threads <= 1) {
-        std::vector<T> scratch(largest_group);
-        for (std::size_t b = 0; b < buckets; ++b) {
-            sort_group(b, scratch);
-        }
+    if (workers == 1) {
+        for (std::size_t b = 0; b < slots; ++b) group(b);
     } else {
         std::atomic<std::size_t> next{0};
-        pool->run(static_cast<unsigned>(group_threads), [&](unsigned) {
-            std::vector<T> scratch(largest_group);
+        pool->run(workers, [&](unsigned) {
             for (;;) {
-                const std::size_t b =
-                    next.fetch_add(1, std::memory_order_relaxed);
-                if (b >= buckets) break;
-                sort_group(b, scratch);
+                const auto b = next.fetch_add(1, std::memory_order_relaxed);
+                if (b >= slots) break;
+                group(b);
             }
         });
     }
@@ -467,7 +352,7 @@ void parallel_sort(T* data, std::size_t n,
                    const options& opt = {},
                    const parallel_options& popt = {},
                    Fallback fallback = Fallback{}) {
-    auto key = [](const T& value) { return detail::key_of(value); };
+    oblivone::detail::native_key key;
     if constexpr (std::is_same<T, double>::value) {
         auto less = [](const T& a, const T& b) {
             return detail::less_double(a, b);

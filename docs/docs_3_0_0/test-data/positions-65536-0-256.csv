@@ -1,0 +1,7 @@
+pattern,n,slot_load,sample_size,limit,slots,empty,singletons,collisions,largest,small_items,large_items,exact_key
+random,65536,0,256,65536,1024,0,0,64512,584,0,65536,0
+outlier,65536,0,256,65536,1024,0,0,64512,585,0,65536,0
+normal,65536,0,256,65536,1024,0,0,64512,763,2783,62753,0
+two_clusters,65536,0,256,65536,1024,0,0,64512,991,0,65536,0
+u32_permutation,65536,0,256,65536,65536,0,65536,0,1,0,0,1
+u32_dense,65536,0,256,65536,100,0,0,65436,711,0,0,1

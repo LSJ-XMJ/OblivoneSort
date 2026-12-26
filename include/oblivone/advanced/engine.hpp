@@ -135,11 +135,11 @@ public:
                 ? static_cast<unsigned>(owner) % workers_
                 : next_home_.fetch_add(1, std::memory_order_relaxed) % workers_;
         const int clamped = (std::max)(0, (std::min)(2, lane));
-        pending_.fetch_add(1, std::memory_order_relaxed);
-        queued_[clamped].fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(queues_[home].mutex);
             queues_[home].lanes[clamped].push_back(std::move(fn));
+            pending_.fetch_add(1, std::memory_order_relaxed);
+            queued_[clamped].fetch_add(1, std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);
@@ -304,14 +304,8 @@ private:
                     std::lock_guard<std::mutex> lock(error_mutex_);
                     if (!error_) error_ = std::current_exception();
                 }
-                pending_.store(0, std::memory_order_relaxed);
-                stopping_.store(true, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lock(wait_mutex_);
-                }
-                done_cv_.notify_all();
-                wake_.notify_all();
-                return;
+                // Finish accounting for every submitted task. Resetting pending_
+                // here could race another completion and wrap it below zero.
             }
 
             // A finished task may make reserved capacity available for a

@@ -22,7 +22,7 @@ std::uint64_t key_of(const T& value) {
 template <class T, class Fallback = default_fallback>
 void sort(T* data, std::size_t n, const options& opt = {},
           Fallback fallback = Fallback{}) {
-    auto key = [](const T& value) { return detail::key_of(value); };
+    oblivone::detail::native_key key;
 
     if constexpr (std::is_same<T, double>::value) {
         auto less = [](const T& a, const T& b) {

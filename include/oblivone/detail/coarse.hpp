@@ -3,13 +3,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 
 namespace oblivone {
 namespace detail {
 
-// Root coarse partition for numeric values. The public key mapping is
-// order-preserving but not value-linear, so value ranges are used here only
-// when the input is arithmetic and contains no NaN.
 inline std::size_t automatic_coarse_buckets(std::size_t n) {
     return (std::max)(std::size_t(512),
                       (std::min)(std::size_t(1024), n / 8000));
@@ -24,14 +22,15 @@ inline std::size_t automatic_local_buckets(std::size_t n) {
 struct value_bucket_map {
     bool enabled = false;
     double minimum = 0.0;
+    double maximum = 0.0;
     double scale = 1.0;
     std::size_t buckets = 1;
 
     std::size_t index(double value) const {
         const double x = (value - minimum) * scale;
-        if (x <= 0.0) return 0;
-        if (x >= static_cast<double>(buckets)) return buckets - 1;
-        return static_cast<std::size_t>(x);
+        // Clamp both tails before conversion. Unordered (NaN) goes last.
+        if (!(x < static_cast<double>(buckets))) return buckets - 1;
+        return x > 0.0 ? static_cast<std::size_t>(x) : 0;
     }
 };
 
@@ -39,10 +38,15 @@ inline value_bucket_map make_value_bucket_map(double minimum, double maximum,
                                               std::size_t buckets) {
     value_bucket_map map;
     if (!(maximum > minimum) || buckets < 2) return map;
+    const double span = maximum - minimum;
+    if (!std::isfinite(span)) return map;
+    const double scale = static_cast<double>(buckets) / span;
+    if (!(scale > 0.0) || !std::isfinite(scale)) return map;
     map.enabled = true;
     map.minimum = minimum;
+    map.maximum = maximum;
     map.buckets = buckets;
-    map.scale = static_cast<double>(buckets) / (maximum - minimum);
+    map.scale = scale;
     return map;
 }
 

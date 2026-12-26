@@ -64,136 +64,25 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
                                          static_cast<std::size_t>(threads) * 2));
     eng->set_memory_limit(par_opt.memory_budget);
 
-    std::vector<std::uint64_t> mins(threads);
-    std::vector<std::uint64_t> maxs(threads);
-    std::vector<T> value_mins;
-    std::vector<T> value_maxs;
-    std::vector<unsigned char> value_nan(threads, 0);
-    if constexpr (std::is_arithmetic<T>::value) {
-        value_mins.resize(threads);
-        value_maxs.resize(threads);
+    std::size_t buckets = par_opt.coarse_buckets ? par_opt.coarse_buckets
+        : oblivone::detail::automatic_coarse_buckets(n);
+    buckets = (std::min)(buckets, n);
+    if (par_opt.max_buckets) buckets = (std::min)(buckets, par_opt.max_buckets);
+    if (buckets < 2 || sort_opt.max_depth <= 0) {
+        fallback(data, data + n, less);
+        return;
     }
-    for (unsigned t = 0; t < threads; ++t) {
-        eng->submit(
-            [&, t] {
-                const std::size_t lo = n * t / threads;
-                const std::size_t hi = n * (t + 1) / threads;
-                std::uint64_t mn = key(data[lo]);
-                std::uint64_t mx = mn;
-                if constexpr (std::is_arithmetic<T>::value) {
-                    bool nan = false;
-                    if constexpr (std::is_floating_point<T>::value) {
-                        // 首元素可能是 NaN：跳过它，从第一个非 NaN 元素起统计值域，
-                        // 否则 vmn/vmx 被 NaN 污染，整个数组会退回 key 分桶。
-                        std::size_t first = lo;
-                        while (first < hi && std::isnan(data[first])) {
-                            nan = true;
-                            ++first;
-                        }
-                        if (first < hi) {
-                            T vmn = data[first];
-                            T vmx = vmn;
-                            for (std::size_t i = first + 1; i < hi; ++i) {
-                                const std::uint64_t k = key(data[i]);
-                                if (k < mn) mn = k;
-                                if (k > mx) mx = k;
-                                if (std::isnan(data[i])) {
-                                    nan = true;
-                                } else {
-                                    vmn = (std::min)(vmn, data[i]);
-                                    vmx = (std::max)(vmx, data[i]);
-                                }
-                            }
-                            value_mins[t] = vmn;
-                            value_maxs[t] = vmx;
-                        } else {
-                            // 本块全是 NaN：值域无效，靠 nan 标记禁用 value map。
-                            value_mins[t] = T(0);
-                            value_maxs[t] = T(0);
-                        }
-                        value_nan[t] = nan ? 1 : 0;
-                    } else {
-                        T vmn = data[lo];
-                        T vmx = vmn;
-                        for (std::size_t i = lo + 1; i < hi; ++i) {
-                            vmn = (std::min)(vmn, data[i]);
-                            vmx = (std::max)(vmx, data[i]);
-                            const std::uint64_t k = key(data[i]);
-                            if (k < mn) mn = k;
-                            if (k > mx) mx = k;
-                        }
-                        value_mins[t] = vmn;
-                        value_maxs[t] = vmx;
-                        value_nan[t] = 0;
-                    }
-                } else {
-                    for (std::size_t i = lo + 1; i < hi; ++i) {
-                        const std::uint64_t k = key(data[i]);
-                        if (k < mn) mn = k;
-                        if (k > mx) mx = k;
-                    }
-                }
-                mins[t] = mn;
-                maxs[t] = mx;
-            },
-            0, static_cast<int>(t));
-    }
-    eng->wait();
-
-    std::uint64_t minimum = mins[0];
-    std::uint64_t maximum = maxs[0];
-    for (unsigned t = 1; t < threads; ++t) {
-        minimum = (std::min)(minimum, mins[t]);
-        maximum = (std::max)(maximum, maxs[t]);
-    }
+    const auto range = oblivone::detail::measure_keys(data, n, key);
+    const auto minimum = range.lo, maximum = range.hi;
     if (minimum == maximum) return;
-
     oblivone::detail::value_bucket_map value_map;
-    if constexpr (std::is_arithmetic<T>::value) {
-        T vmin = value_mins[0];
-        T vmax = value_maxs[0];
-        bool nan = value_nan[0] != 0;
-        for (unsigned t = 1; t < threads; ++t) {
-            nan = nan || value_nan[t] != 0;
-            vmin = (std::min)(vmin, value_mins[t]);
-            vmax = (std::max)(vmax, value_maxs[t]);
-        }
-        if (!nan) {
-            const std::size_t coarse =
-                par_opt.coarse_buckets
-                    ? par_opt.coarse_buckets
-                    : oblivone::detail::automatic_coarse_buckets(n);
-            std::size_t coarse_count =
-                (std::max)(std::size_t(1), (std::min)(n, coarse));
-            // max_buckets 同时限制粗桶数：用最终桶数构造映射，
-            // 避免 scale 按旧桶数计算导致整段值域挤进末尾桶。
-            if (par_opt.max_buckets) {
-                coarse_count = (std::min)(coarse_count, par_opt.max_buckets);
-            }
-            value_map = oblivone::detail::make_value_bucket_map(
-                static_cast<double>(vmin), static_cast<double>(vmax),
-                coarse_count);
-        }
+    if constexpr (std::is_same<KeyFn, oblivone::detail::native_key>::value &&
+                  std::is_floating_point<T>::value) {
+        if (!par_opt.sample_buckets)
+            value_map = oblivone::detail::float_projection(data, n, buckets, sort_opt.sample_size);
     }
-
     oblivone::options effective = sort_opt;
-    std::size_t buckets = value_map.enabled
-                              ? value_map.buckets
-                              : (effective.bucket_limit
-                                     ? effective.bucket_limit
-                                     : 1);
-    if (par_opt.max_buckets) {
-        buckets = (std::min)(buckets, par_opt.max_buckets);
-    }
-    buckets = (std::max)(std::size_t(1), buckets);
-    value_map.buckets = buckets;
-    if (value_map.enabled) {
-        effective.bucket_limit =
-            par_opt.local_bucket_limit
-                ? par_opt.local_bucket_limit
-                : oblivone::detail::automatic_local_buckets(n);
-    }
-
+    if (par_opt.local_bucket_limit) effective.bucket_limit = par_opt.local_bucket_limit;
     auto node = std::make_shared<
         root_node<T, KeyFn, LessFn, Fallback>>(
         *eng, data, n, threads, buckets, 0,
@@ -242,7 +131,7 @@ void parallel_sort(T* data, std::size_t n,
                    const oblivone::options& sort_opt = {},
                    const options& par_opt = {},
                    Fallback fallback = Fallback{}) {
-    auto key = [](const T& value) { return oblivone::detail::key_of(value); };
+    oblivone::detail::native_key key;
     if constexpr (std::is_same<T, double>::value) {
         auto less = [](const T& a, const T& b) {
             return oblivone::detail::less_double(a, b);
@@ -266,7 +155,7 @@ void parallel_sort(executor& ex, T* data, std::size_t n,
                    const oblivone::options& sort_opt = {},
                    const options& par_opt = {},
                    Fallback fallback = Fallback{}) {
-    auto key = [](const T& value) { return oblivone::detail::key_of(value); };
+    oblivone::detail::native_key key;
     if constexpr (std::is_same<T, double>::value) {
         auto less = [](const T& a, const T& b) {
             return oblivone::detail::less_double(a, b);

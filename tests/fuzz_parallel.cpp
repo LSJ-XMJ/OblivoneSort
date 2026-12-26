@@ -73,11 +73,11 @@ int main(int argc, char** argv) {
     std::uniform_int_distribution<std::int64_t> id(-1000000, 1000000);
 
     for (std::uint64_t it = 0; it < iterations; ++it) {
-        const std::size_t n = static_cast<std::size_t>(choose(rng) % 40000);
+        const std::size_t n = it % 4 == 0 ? 4096 + rng() % 4096 : rng() % 6144;
         std::vector<double> values(n);
         for (auto& x : values) x = d(rng);
 
-        const int pattern = choose(rng) % 6;
+        const int pattern = it % 4 == 0 ? 0 : choose(rng) % 6;
         if (pattern == 1) {
             std::sort(values.begin(), values.end(), key_less);
         } else if (pattern == 2) {
@@ -104,16 +104,17 @@ int main(int argc, char** argv) {
         opt.leaf_sort = static_cast<std::size_t>(choose(rng) % 33);
         opt.scan_threshold = static_cast<std::size_t>(choose(rng) % 513);
         opt.max_depth = 1 + choose(rng) % 12;
-        opt.bucket_limit = static_cast<std::size_t>(choose(rng) % 4097);
+        opt.bucket_limit = rng() % 4097;
+        opt.slot_load = rng() % 6;
+        opt.sample_size = (it % 3 == 0) ? 0 : 1 + rng() % 512;
         opt.cache_bucket_index = (choose(rng) % 2) == 0;
 
         oblivone::parallel_options popt;
-        popt.threads = 1 + static_cast<unsigned>(choose(rng) % 8);
-        popt.min_n = 1000 + static_cast<std::size_t>(choose(rng) % 5000);
-        popt.max_buckets = static_cast<std::size_t>(choose(rng) % 65537);
+        popt.threads = it % 4 == 0 ? 2 : 1 + static_cast<unsigned>(choose(rng) % 8);
+        popt.min_n = it % 4 == 0 ? 0 : 1000 + rng() % 5000;
+        popt.max_buckets = rng() % 65537;
         popt.coarse_buckets = static_cast<std::size_t>(choose(rng) % 1033);
-        popt.local_bucket_limit =
-            static_cast<std::size_t>(choose(rng) % 4100);
+        popt.local_bucket_limit = rng() % 4100;
         if ((choose(rng) % 4) == 0) {
             popt.scratch_budget =
                 1024 + static_cast<std::size_t>(choose(rng) % 1000000);

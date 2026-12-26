@@ -98,7 +98,9 @@ oblivone::options random_options(std::mt19937_64& rng) {
     opt.leaf_sort = static_cast<std::size_t>(d(rng) % 33);
     opt.scan_threshold = static_cast<std::size_t>(d(rng) % 513);
     opt.max_depth = 1 + d(rng) % 12;
-    opt.bucket_limit = static_cast<std::size_t>(d(rng) % 4097);
+    opt.slot_load = rng() % 9;
+    opt.sample_size = (rng() % 3 == 0) ? 0 : 1 + rng() % 512;
+    opt.bucket_limit = static_cast<std::size_t>(rng() % 4097);
     return opt;
 }
 
@@ -114,7 +116,7 @@ int main(int argc, char** argv) {
     std::uniform_int_distribution<int> choose(0, 1000);
 
     for (std::uint64_t it = 0; it < iterations; ++it) {
-        const std::size_t n = static_cast<std::size_t>(choose(rng) % 2000);
+        const std::size_t n = static_cast<std::size_t>(rng() % 2000);
         const int pattern = choose(rng) % 7;
         const oblivone::options opt = random_options(rng);
 

@@ -52,7 +52,6 @@ public:
           value_map_(value_map) {
         chunks_ = (std::min)(workers_, n_);
         if (chunks_ == 0) chunks_ = 1;
-        cached_ = sort_opt.cache_bucket_index && buckets_ <= 65536;
 
         if (par_opt.sample_buckets && n_ > 4096 && buckets_ > 1) {
             const std::size_t sample_size = (std::min)(n_, std::size_t(16384));
@@ -60,7 +59,7 @@ public:
             if (buckets_ > 1) {
                 std::vector<std::uint64_t> sample(sample_size);
                 for (std::size_t i = 0; i < sample_size; ++i) {
-                    sample[i] = key_(data_[n_ * i / sample_size]);
+                    sample[i] = key_(data_[static_cast<std::size_t>(std::uint64_t(n_) * i / sample_size)]);
                 }
                 std::sort(sample.begin(), sample.end());
                 boundaries_.resize(buckets_ - 1);
@@ -149,8 +148,8 @@ private:
     }
 
     void count_chunk(std::size_t index) {
-        const std::size_t lo = n_ * index / chunks_;
-        const std::size_t hi = n_ * (index + 1) / chunks_;
+        const std::size_t lo = static_cast<std::size_t>(std::uint64_t(n_) * index / chunks_);
+        const std::size_t hi = static_cast<std::size_t>(std::uint64_t(n_) * (index + 1) / chunks_);
         auto& row = counts_[index];
         if (cached_) {
             for (std::size_t i = lo; i < hi; ++i) {
@@ -198,8 +197,8 @@ private:
     }
 
     void scatter_chunk(std::size_t index) {
-        const std::size_t lo = n_ * index / chunks_;
-        const std::size_t hi = n_ * (index + 1) / chunks_;
+        const std::size_t lo = static_cast<std::size_t>(std::uint64_t(n_) * index / chunks_);
+        const std::size_t hi = static_cast<std::size_t>(std::uint64_t(n_) * (index + 1) / chunks_);
         auto& off = offsets_[index];
         if (cached_) {
             for (std::size_t i = lo; i < hi; ++i) {
@@ -225,8 +224,8 @@ private:
     }
 
     void copy_chunk(std::size_t index) {
-        const std::size_t lo = n_ * index / chunks_;
-        const std::size_t hi = n_ * (index + 1) / chunks_;
+        const std::size_t lo = static_cast<std::size_t>(std::uint64_t(n_) * index / chunks_);
+        const std::size_t hi = static_cast<std::size_t>(std::uint64_t(n_) * (index + 1) / chunks_);
         std::copy(buffer_.begin() + static_cast<std::ptrdiff_t>(lo),
                   buffer_.begin() + static_cast<std::ptrdiff_t>(hi), data_ + lo);
         if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {

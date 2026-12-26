@@ -1,7 +1,8 @@
 #ifndef OBLIVONE_DETAIL_CORE_HPP
 #define OBLIVONE_DETAIL_CORE_HPP
 
-#include "../options.hpp"
+#include "projection.hpp"
+#include <memory>
 
 #include <algorithm>
 #include <cstddef>
@@ -47,133 +48,147 @@ bool budgeted_insertion(T* first, std::size_t n, const Less& less,
     return true;
 }
 
-// 对 [a, a+m) 做一次分桶排序。
-// buf 至少 m 个元素；递归层共用同一个 buf。
-// bucket_index 非空时缓存本层桶号；递归层共用同一个表，父层 scatter
-// 完成后子层可以覆盖前 m 个位置。
-template <class T, class KeyFn, class LessFn, class Fallback,
-          class Index = std::uint16_t>
-void sort_range(T* a, std::size_t m, int depth, const KeyFn& key,
-                const LessFn& less, Fallback& fallback, const options& opt,
-                std::vector<T>& buf,
-                std::vector<Index>* bucket_index = nullptr) {
-    if (m < 2) return;
-
-    // 嵌套块有序快速路径；顶层已经由 dispatcher 做过。
-    if (depth > 0 && opt.scan_threshold > 0 && m > opt.scan_threshold) {
-        bool ascending = true;
-        bool descending = true;
-        for (std::size_t i = 1; i < m; ++i) {
-            if (less(a[i], a[i - 1])) ascending = false;
-            if (less(a[i - 1], a[i])) descending = false;
-            if (!ascending && !descending) break;
-        }
-        if (ascending) return;
-        if (descending) {
-            std::reverse(a, a + m);
-            return;
-        }
-        if (budgeted_insertion(a, m, less, m / 8)) return;
-    }
-
-    if (m < opt.small_sort || depth >= opt.max_depth) {
-        fallback(a, a + m, less);
-        return;
-    }
-
-    std::uint64_t minimum = key(a[0]);
-    std::uint64_t maximum = minimum;
-    for (std::size_t i = 1; i < m; ++i) {
-        const std::uint64_t k = key(a[i]);
-        if (k < minimum) minimum = k;
-        if (k > maximum) maximum = k;
-    }
-    if (minimum == maximum) return;
-
-    const std::size_t limit = opt.bucket_limit ? opt.bucket_limit : 1;
-    const std::size_t buckets =
-        (std::max)(std::size_t(1), (std::min)(m, limit));
-    const std::uint64_t range = maximum - minimum;
-    const double scale =
-        static_cast<double>(buckets) / static_cast<double>(range);
-
-    auto bucket_of = [&](std::uint64_t k) -> std::size_t {
-        if (k <= minimum) return 0;
-        if (k >= maximum) return buckets - 1;
-        const double pos = static_cast<double>(k - minimum) * scale;
-        const std::size_t b = static_cast<std::size_t>(pos);
-        return b >= buckets ? buckets - 1 : b;
-    };
-
-    std::vector<std::uint32_t> count(buckets, 0);
-    if (bucket_index) {
-        for (std::size_t i = 0; i < m; ++i) {
-            const std::size_t b = bucket_of(key(a[i]));
-            (*bucket_index)[i] = static_cast<Index>(b);
-            ++count[b];
-        }
-    } else {
-        for (std::size_t i = 0; i < m; ++i) {
-            ++count[bucket_of(key(a[i]))];
-        }
-    }
-
-    std::vector<std::uint32_t> start(buckets, 0);
-    std::vector<std::uint32_t> end(buckets, 0);
-    std::uint32_t sum = 0;
-    for (std::size_t b = 0; b < buckets; ++b) {
-        start[b] = sum;
-        sum += count[b];
-        end[b] = sum;
-    }
-
-    std::vector<std::uint32_t> pos = start;
-    if (bucket_index) {
-        for (std::size_t i = 0; i < m; ++i) {
-            const std::size_t b =
-                static_cast<std::size_t>((*bucket_index)[i]);
-            buf[static_cast<std::size_t>(pos[b]++)] = a[i];
-        }
-    } else {
-        for (std::size_t i = 0; i < m; ++i) {
-            const std::size_t b = bucket_of(key(a[i]));
-            buf[static_cast<std::size_t>(pos[b]++)] = a[i];
-        }
-    }
-    std::copy(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(m), a);
-
-    for (std::size_t b = 0; b < buckets; ++b) {
-        const std::size_t len =
-            static_cast<std::size_t>(end[b] - start[b]);
-        if (len < 2) continue;
-
-        T* group = a + start[b];
-        if (len < opt.leaf_sort) {
-            if (len == 2) {
-                sort2_less(group, less);
-            } else if (len == 3) {
-                sort3_less(group, less);
-            } else {
-                for (std::size_t i = 1; i < len; ++i) {
-                    T value = std::move(group[i]);
-                    std::size_t j = i;
-                    while (j > 0 && less(value, group[j - 1])) {
-                        group[j] = std::move(group[j - 1]);
-                        --j;
-                    }
-                    group[j] = std::move(value);
-                }
+template<class T, class Less>
+void finish_small(T* data, std::size_t n, const Less& less) {
+    if (n == 2) sort2_less(data, less);
+    else if (n == 3) sort3_less(data, less);
+    else {
+        for (std::size_t i = 1; i < n; ++i) {
+            T x = std::move(data[i]);
+            std::size_t j = i;
+            while (j && less(x, data[j - 1])) {
+                data[j] = std::move(data[j - 1]);
+                --j;
             }
-        } else if (len < opt.small_sort) {
-            fallback(group, group + len, less);
-        } else {
-            sort_range(group, len, depth + 1, key, less, fallback, opt, buf,
-                       bucket_index);
+            data[j] = std::move(x);
         }
     }
 }
 
+template<class T, class Less>
+bool already_ordered(T* a, std::size_t m, const Less& less) {
+    std::size_t i = 1;
+    while (i < m) {
+        if (less(a[i], a[i - 1])) {
+            for (++i; i < m; ++i) if (less(a[i - 1], a[i])) return false;
+            std::reverse(a, a + m);
+            return true;
+        }
+        if (less(a[i - 1], a[i])) {
+            for (++i; i < m; ++i) if (less(a[i], a[i - 1])) return false;
+            return true;
+        }
+        ++i;
+    }
+    return true;
+}
+
+// At entry a holds the input. At exit the sorted range is in other if
+// to_other, otherwise in a. Every child owns the same slice of BOTH arrays.
+// A second scatter therefore writes straight into the required output.
+template <class T, class Key, class Less, class Fallback>
+void rank_range(T* a, T* other, bool to_other, std::size_t m, int depth,
+                const Key& key, const Less& less, Fallback& fallback,
+                const options& opt, std::uint16_t* cache) {
+    const auto finish = [&] {
+        if (to_other) std::copy_n(a, m, other);
+    };
+    if (m < 2) return finish();
+    if (depth && opt.scan_threshold && m > opt.scan_threshold) {
+        if (already_ordered(a, m, less) ||
+            budgeted_insertion(a, m, less, (std::min)(m / 8, std::size_t(64))))
+            return finish();
+    }
+    const auto slots = candidate_slots(m, opt);
+    if (m < opt.small_sort || depth >= opt.max_depth || slots < 2) {
+        fallback(a, a + m, less);
+        return finish();
+    }
+    const auto p = make_projection(a, m, key, slots, opt.bucket_limit, opt.sample_size);
+    if (p.constant) return finish();
+
+    std::uint32_t local[256];
+    std::unique_ptr<std::uint32_t[]> heap;
+    if (p.slots > 256) heap.reset(new std::uint32_t[p.slots]);
+    auto* row = heap ? heap.get() : local;
+    std::fill_n(row, p.slots, 0u);
+    if (p.slots > 65536) cache = nullptr;
+    if constexpr (std::is_same<Key, native_key>::value && std::is_integral<T>::value) {
+        if (p.exact) {
+            for (std::size_t i = 0; i < m; ++i)
+                ++row[static_cast<std::size_t>(key(a[i]) - p.minimum)];
+            auto* out = to_other ? other : a;
+            for (std::size_t b = 0; b < p.slots; ++b) {
+                if (row[b]) out = std::fill_n(out, row[b], integer_at<T>(p.minimum + b));
+            }
+            return;
+        }
+    }
+    bool bijective = false;
+    with_index<T>(p, key, [&](auto index) {
+        if (cache) {
+            for (std::size_t i = 0; i < m; ++i) {
+                const auto b = index(a[i]);
+                cache[i] = static_cast<std::uint16_t>(b);
+                ++row[b];
+            }
+        } else {
+            for (std::size_t i = 0; i < m; ++i) ++row[index(a[i])];
+        }
+        // A bijection certifies final ranks without any correction pass.
+        if (p.slots == m &&
+            std::all_of(row, row + m, [](std::uint32_t c) { return c == 1; })) {
+            bijective = true;
+            for (std::size_t i = 0; i < m; ++i)
+                other[cache ? cache[i] : index(a[i])] = a[i];
+            return;
+        }
+        correct_positions(row, p.slots);
+        if (cache) {
+            for (std::size_t i = 0; i < m; ++i) other[row[cache[i]]++] = a[i];
+        } else {
+            for (std::size_t i = 0; i < m; ++i) other[row[index(a[i])]++] = a[i];
+        }
+    });
+
+    // Equal keys occupy contiguous positions. Preserve every original payload.
+    if (p.exact || bijective) {
+        if (!to_other) std::copy_n(other, m, a);
+        return;
+    }
+    std::size_t first = 0, copy_from = 0;
+    for (std::size_t b = 0; b < p.slots; ++b) {
+        const std::size_t end = row[b];
+        const auto len = end - first;
+        if (len > 1) {
+            if (len < opt.leaf_sort) {
+                finish_small(other + first, len, less);
+            } else {
+                if (!to_other && copy_from < first)
+                    std::copy(other + copy_from, other + first, a + copy_from);
+                if (len == m) {
+                    // Even a badly aliased sample must make progress.
+                    fallback(other, other + m, less);
+                    if (!to_other) std::copy_n(other, m, a);
+                    return;
+                }
+                rank_range(other + first, a + first, !to_other, len, depth + 1,
+                           key, less, fallback, opt, cache ? cache + first : nullptr);
+                copy_from = end;
+            }
+        }
+        first = end;
+    }
+    if (!to_other && copy_from < m) std::copy(other + copy_from, other + m, a + copy_from);
+}
+
+// Source-only advanced scheduler owns a vector scratch per active group.
+template<class T, class Key, class Less, class Fallback>
+void sort_range(T* a, std::size_t m, int depth, const Key& key, const Less& less,
+                Fallback& fallback, const options& opt, std::vector<T>& buf) {
+    rank_range(a, buf.data(), false, m, depth, key, less, fallback, opt, nullptr);
+}
+
 }  // namespace detail
 }  // namespace oblivone
-
 #endif  // OBLIVONE_DETAIL_CORE_HPP

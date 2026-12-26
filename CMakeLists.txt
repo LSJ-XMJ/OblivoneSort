@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-# Released 2.0.1.
-project(OblivoneSort VERSION 2.0.1 LANGUAGES CXX)
+project(OblivoneSort VERSION 3.0.0 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 
@@ -29,6 +28,22 @@ target_link_libraries(oblivone_advanced INTERFACE oblivone Threads::Threads)
 
 option(OBLIVONE_BUILD_BENCHMARKS "Build local benchmarks" OFF)
 if(OBLIVONE_BUILD_BENCHMARKS)
+    set(OBLIVONE_PREVIOUS_INCLUDE "" CACHE PATH "Optional 2.0.1 include directory for paired benchmarks")
+    if(OBLIVONE_PREVIOUS_INCLUDE)
+        add_library(oblivone_previous OBJECT bench/previous.cpp)
+        target_include_directories(oblivone_previous PRIVATE "${OBLIVONE_PREVIOUS_INCLUDE}")
+        target_compile_features(oblivone_previous PRIVATE cxx_std_17)
+        target_link_libraries(oblivone_previous PRIVATE Threads::Threads)
+        if(MSVC)
+            target_compile_options(oblivone_previous PRIVATE /utf-8)
+        endif()
+        add_executable(bench_versions bench/bench_versions.cpp $<TARGET_OBJECTS:oblivone_previous>)
+        target_link_libraries(bench_versions PRIVATE oblivone_parallel)
+    endif()
+
+    add_executable(bench_positions bench/bench_positions.cpp)
+    target_link_libraries(bench_positions PRIVATE oblivone)
+
     add_executable(bench_standard bench/bench_standard.cpp)
     target_link_libraries(bench_standard PRIVATE oblivone)
 
@@ -43,6 +58,14 @@ if(OBLIVONE_BUILD_BENCHMARKS)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(test_positions tests/test_positions.cpp)
+    target_link_libraries(test_positions PRIVATE oblivone_parallel)
+    add_test(NAME test_positions COMMAND test_positions)
+
+    add_executable(test_regressions tests/test_regressions.cpp)
+    target_link_libraries(test_regressions PRIVATE oblivone_advanced oblivone_parallel)
+    add_test(NAME test_regressions COMMAND test_regressions)
+
     add_executable(test_sort tests/test_sort.cpp)
     target_link_libraries(test_sort PRIVATE oblivone)
     add_test(NAME test_sort COMMAND test_sort)

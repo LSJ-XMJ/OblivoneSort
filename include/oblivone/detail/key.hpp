@@ -64,6 +64,12 @@ std::uint64_t key_of(const T& value) {
     }
 }
 
+// Only the default order admits a projection on the underlying values.
+struct native_key {
+    template <class T>
+    std::uint64_t operator()(const T& x) const { return detail::key_of(x); }
+};
+
 inline bool less_double(double a, double b) {
     if (std::isnan(a)) return false;
     if (std::isnan(b)) return true;
