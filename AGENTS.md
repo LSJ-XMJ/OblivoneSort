@@ -7,7 +7,7 @@
 
 - C++17、header-only、**非稳定**分布排序；Apache-2.0；无第三方运行时依赖。
 - 作者：肖明杰；仓库：<https://github.com/LSJ-XMJ/OblivoneSort>。
-- 当前版本：`3.0.0`（concept DOI `10.5281/zenodo.23675733`）。
+- 当前版本：`3.0.0`（2026-12-26 发布；concept DOI `10.5281/zenodo.23675733`，version DOI `10.5281/zenodo.25647931`）。
 - 定位：random / smooth 数值分布强；organ / push / few / sorted 落后，不要宣称全场景最快。
 
 ## 架构边界
@@ -50,4 +50,4 @@ ctest --test-dir build --output-on-failure
 - 完整历史、已放弃方向、待办与已知问题：`docs/stop/HANDOFF-2.0.0.md`。
 - 发布数据：`docs/docs_3_0_0/test-record.md` + `test-data/*.csv`。
 - 强外部基线复现：`test_myself/bench/bench_docs.cpp`（需 Boost 1.89 与 TimSort 头，本地）。
-- 当前发布页待核对：GitHub Release 资产数量（应为 5 个 Assets）。
+- 3.0.0 发布页已核对 5 个 Assets（3 个上传包与 2 个自动生成的源码包）。
