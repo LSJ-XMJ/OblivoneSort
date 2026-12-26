@@ -7,6 +7,7 @@ abstract: "C++17 distribution sorting with direct position estimates, prefix cor
 authors:
   - name: "肖明杰 (Xiao Mingjie)"
 repository-code: "https://github.com/LSJ-XMJ/OblivoneSort"
+doi: "10.5281/zenodo.25650266"
 license: "Apache-2.0"
 keywords:
   - "sorting"
