@@ -71,15 +71,13 @@ struct native_key {
 };
 
 inline bool less_double(double a, double b) {
-    if (std::isnan(a)) return false;
-    if (std::isnan(b)) return true;
-    return a < b;
+    // If a is ordered, a failed >= means either a < b or b is NaN.
+    return !std::isgreaterequal(a, b) && !std::isnan(a);
 }
 
 inline bool less_float(float a, float b) {
-    if (std::isnan(a)) return false;
-    if (std::isnan(b)) return true;
-    return a < b;
+    // If a is ordered, a failed >= means either a < b or b is NaN.
+    return !std::isgreaterequal(a, b) && !std::isnan(a);
 }
 
 }  // namespace detail

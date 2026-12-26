@@ -19,51 +19,86 @@ std::uint64_t key_of(const T& value) {
     return detail::key_of(value);
 }
 
-template <class T, class Fallback = default_fallback>
-void sort(T* data, std::size_t n, const options& opt = {},
-          Fallback fallback = Fallback{}) {
-    oblivone::detail::native_key key;
-
-    if constexpr (std::is_same<T, double>::value) {
-        auto less = [](const T& a, const T& b) {
-            return detail::less_double(a, b);
-        };
-        detail::sort_impl(data, n, key, less, opt, fallback);
-    } else if constexpr (std::is_same<T, float>::value) {
-        auto less = [](const T& a, const T& b) {
-            return detail::less_float(a, b);
-        };
-        detail::sort_impl(data, n, key, less, opt, fallback);
-    } else {
-        auto less = [&key](const T& a, const T& b) {
-            return key(a) < key(b);
-        };
-        detail::sort_impl(data, n, key, less, opt, fallback);
+namespace detail {
+struct native_less {
+    template<class T>
+    bool operator()(const T& a, const T& b) const {
+        if constexpr (std::is_same<T, double>::value) return less_double(a, b);
+        else if constexpr (std::is_same<T, float>::value) return less_float(a, b);
+        else return native_key{}(a) < native_key{}(b);
     }
+};
+
+template<class KeyFn>
+struct user_projection {
+    KeyFn& fn;
+    template<class T>
+    std::uint64_t operator()(const T& value) const {
+        return static_cast<std::uint64_t>(fn(value));
+    }
+};
+}  // namespace detail
+
+template <class T, class Fallback = default_fallback>
+void sort(T* data, std::size_t n,
+          const options& opt = {},
+          Fallback fallback = Fallback{}) {
+    detail::sort_impl(data, n, detail::native_key{}, detail::native_less{},
+                      opt, fallback);
 }
 
 template <class T, class Fallback = default_fallback>
-void sort(std::vector<T>& values, const options& opt = {},
+void sort(std::vector<T>& values,
+          const options& opt = {},
           Fallback fallback = Fallback{}) {
     sort(values.data(), values.size(), opt, fallback);
 }
 
+template <class T, class Fallback = default_fallback>
+void sort(T* data, std::size_t n, workspace<T>& work,
+          const options& opt = {},
+          Fallback fallback = Fallback{}) {
+    detail::sort_impl(data, n, detail::native_key{}, detail::native_less{},
+                      opt, fallback, &work);
+}
+
+template <class T, class Fallback = default_fallback>
+void sort(std::vector<T>& values, workspace<T>& work,
+          const options& opt = {},
+          Fallback fallback = Fallback{}) {
+    sort(values.data(), values.size(), work, opt, fallback);
+}
+
 template <class T, class KeyFn, class Fallback = default_fallback>
-void sort_by(T* data, std::size_t n, KeyFn user_key, const options& opt = {},
+void sort_by(T* data, std::size_t n, KeyFn user_key,
+             const options& opt = {},
              Fallback fallback = Fallback{}) {
-    auto key = [&user_key](const T& value) -> std::uint64_t {
-        return static_cast<std::uint64_t>(user_key(value));
-    };
-    auto less = [&key](const T& a, const T& b) {
-        return key(a) < key(b);
-    };
+    detail::user_projection<KeyFn> key{user_key};
+    auto less = [&key](const T& a, const T& b) { return key(a) < key(b); };
     detail::sort_impl(data, n, key, less, opt, fallback);
 }
 
 template <class T, class KeyFn, class Fallback = default_fallback>
-void sort_by(std::vector<T>& values, KeyFn user_key, const options& opt = {},
+void sort_by(std::vector<T>& values, KeyFn user_key,
+             const options& opt = {},
              Fallback fallback = Fallback{}) {
     sort_by(values.data(), values.size(), user_key, opt, fallback);
+}
+
+template <class T, class KeyFn, class Fallback = default_fallback>
+void sort_by(T* data, std::size_t n, KeyFn user_key, workspace<T>& work,
+             const options& opt = {},
+             Fallback fallback = Fallback{}) {
+    detail::user_projection<KeyFn> key{user_key};
+    auto less = [&key](const T& a, const T& b) { return key(a) < key(b); };
+    detail::sort_impl(data, n, key, less, opt, fallback, &work);
+}
+
+template <class T, class KeyFn, class Fallback = default_fallback>
+void sort_by(std::vector<T>& values, KeyFn user_key, workspace<T>& work,
+             const options& opt = {},
+             Fallback fallback = Fallback{}) {
+    sort_by(values.data(), values.size(), user_key, work, opt, fallback);
 }
 
 // 项目专有别名。

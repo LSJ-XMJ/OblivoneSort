@@ -1,13 +1,12 @@
 cff-version: 1.2.0
 message: "If you use OblivoneSort in academic work, please cite this repository."
 title: "OblivoneSort"
-version: "3.0.0"
+version: "3.1.0"
 date-released: "2026-12-26"
 abstract: "C++17 distribution sorting with direct position estimates, prefix corrections and local rank resolution."
 authors:
   - name: "肖明杰 (Xiao Mingjie)"
 repository-code: "https://github.com/LSJ-XMJ/OblivoneSort"
-doi: "10.5281/zenodo.25647931"
 license: "Apache-2.0"
 keywords:
   - "sorting"

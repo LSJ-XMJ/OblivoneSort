@@ -18,7 +18,7 @@ void inspect(const char* pattern, const std::vector<T>& v,
     opt.sample_size = samples;
     opt.bucket_limit = limit;
     const auto n = v.size();
-    const auto slots = oblivone::detail::candidate_slots(n, opt);
+    const auto slots = oblivone::detail::range_slots<T, oblivone::detail::native_key>(n, 0, opt);
     const oblivone::detail::native_key key{};
     auto p = oblivone::detail::make_projection(v.data(), n, key, slots, limit, samples);
     std::vector<std::uint32_t> counts(p.slots);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(OblivoneSort VERSION 3.0.0 LANGUAGES CXX)
+project(OblivoneSort VERSION 3.1.0 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
 
@@ -28,7 +28,7 @@ target_link_libraries(oblivone_advanced INTERFACE oblivone Threads::Threads)
 
 option(OBLIVONE_BUILD_BENCHMARKS "Build local benchmarks" OFF)
 if(OBLIVONE_BUILD_BENCHMARKS)
-    set(OBLIVONE_PREVIOUS_INCLUDE "" CACHE PATH "Optional 2.0.1 include directory for paired benchmarks")
+    set(OBLIVONE_PREVIOUS_INCLUDE "" CACHE PATH "Optional 3.0.0 include directory for paired benchmarks")
     if(OBLIVONE_PREVIOUS_INCLUDE)
         add_library(oblivone_previous OBJECT bench/previous.cpp)
         target_include_directories(oblivone_previous PRIVATE "${OBLIVONE_PREVIOUS_INCLUDE}")
@@ -58,6 +58,18 @@ if(OBLIVONE_BUILD_BENCHMARKS)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(test_workspace tests/test_workspace.cpp)
+    target_link_libraries(test_workspace PRIVATE oblivone_parallel)
+    add_test(NAME test_workspace COMMAND test_workspace)
+
+    add_executable(test_local_ranges tests/test_local_ranges.cpp)
+    target_link_libraries(test_local_ranges PRIVATE oblivone_parallel)
+    add_test(NAME test_local_ranges COMMAND test_local_ranges)
+
+    add_executable(test_shortcuts tests/test_shortcuts.cpp)
+    target_link_libraries(test_shortcuts PRIVATE oblivone_parallel)
+    add_test(NAME test_shortcuts COMMAND test_shortcuts)
+
     add_executable(test_positions tests/test_positions.cpp)
     target_link_libraries(test_positions PRIVATE oblivone_parallel)
     add_test(NAME test_positions COMMAND test_positions)

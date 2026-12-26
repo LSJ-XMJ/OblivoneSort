@@ -3,7 +3,7 @@
 
 namespace oblivone {
 
-inline constexpr const char* version = "3.0.0";
+inline constexpr const char* version = "3.1.0";
 
 }  // namespace oblivone
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cmath>
 
 namespace oblivone {
@@ -30,7 +31,9 @@ struct value_bucket_map {
         const double x = (value - minimum) * scale;
         // Clamp both tails before conversion. Unordered (NaN) goes last.
         if (!(x < static_cast<double>(buckets))) return buckets - 1;
-        return x > 0.0 ? static_cast<std::size_t>(x) : 0;
+        // All distributed ranges fit uint32_t. Avoid a 64-bit unsigned
+        // floating conversion on the hot path.
+        return x > 0.0 ? static_cast<std::uint32_t>(x) : 0;
     }
 };
 

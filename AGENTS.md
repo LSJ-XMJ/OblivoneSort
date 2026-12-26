@@ -7,17 +7,18 @@
 
 - C++17、header-only、**非稳定**分布排序；Apache-2.0；无第三方运行时依赖。
 - 作者：肖明杰；仓库：<https://github.com/LSJ-XMJ/OblivoneSort>。
-- 当前版本：`3.0.0`（2026-12-26 发布；concept DOI `10.5281/zenodo.23675733`，version DOI `10.5281/zenodo.25647931`）。
-- 定位：random / smooth 数值分布强；organ / push / few / sorted 落后，不要宣称全场景最快。
+- 当前版本 `3.1.0`，concept DOI `10.5281/zenodo.23675733`。
+- 性能随分布、记录大小、线程数变化，参照本版测试表，不宣称全场景最快。
 
 ## 架构边界
 
 - `include/oblivone/sort.hpp`：串行公开入口（`sort` / `sort_by` / `xsort` / `xsort_by` / `key_of`）。
+- `include/oblivone/workspace.hpp`：可复用元素和下标缓冲区，同一实例不能并发使用。
 - `include/oblivone/detail/`：串行核心（key、dispatch、core、fallback、coarse）。
 - `include/oblivone/parallel.hpp`：**正式**并行 API（`thread_pool` / `parallel_sort`）；唯一允许依赖 `<thread>` 的公共头。
 - `include/oblivone/advanced/`：实验调度器，**不安装、非公开 API**；不要提升为正式接口。
 - `test_myself/`：本地实验区，gitignored；不是发布源码，**禁止把其中代码直接复制进公开实现**。
-- `docs/docs_3_0_0{,_EN}/`：发布文档；`docs/stop/`：内部文档（gitignored，不进云端）。
+- `docs/docs_3_1_0{,_EN}/`：发布文档；`docs/stop/`：内部文档（gitignored，不进云端）。
 
 ## 硬约束
 
@@ -40,7 +41,7 @@ cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 ```
 
-- 期望 `ctest 10/10`；安装后另用 `tests/consumer` 复核两个导出目标。
+- 期望 `ctest 13/13`；安装后另用 `tests/consumer` 复核两个导出目标。
 - CI：`.github/workflows/ci.yml`（3 OS + ASan/UBSan）、`tsan.yml`（Ubuntu TSan，push 含 `main`）。
 - Windows 原生不支持 TSan；TSan 只能在 Linux/WSL/GitHub 跑。
 - 旧 `build-release/` 是从旧路径复制的，CMake 缓存已失效，不要用它判断结果。
@@ -48,6 +49,6 @@ ctest --test-dir build --output-on-failure
 ## 交接要点
 
 - 完整历史、已放弃方向、待办与已知问题：`docs/stop/HANDOFF-2.0.0.md`。
-- 发布数据：`docs/docs_3_0_0/test-record.md` + `test-data/*.csv`。
+- 发布数据：`docs/docs_3_1_0/test-record.md` + `test-data/*.csv`。
 - 强外部基线复现：`test_myself/bench/bench_docs.cpp`（需 Boost 1.89 与 TimSort 头，本地）。
 - 3.0.0 发布页已核对 5 个 Assets（3 个上传包与 2 个自动生成的源码包）。

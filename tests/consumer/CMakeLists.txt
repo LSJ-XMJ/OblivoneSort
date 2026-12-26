@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(oblivone_consumer LANGUAGES CXX)
-find_package(oblivone 3.0.0 EXACT CONFIG REQUIRED)
+find_package(oblivone 3.1.0 EXACT CONFIG REQUIRED)
 add_executable(serial_client serial.cpp)
 target_link_libraries(serial_client PRIVATE oblivone::oblivone)
 add_executable(parallel_client parallel.cpp)

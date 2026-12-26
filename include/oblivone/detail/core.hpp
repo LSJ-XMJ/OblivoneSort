@@ -2,11 +2,12 @@
 #define OBLIVONE_DETAIL_CORE_HPP
 
 #include "projection.hpp"
-#include <memory>
+#include "repeated.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -65,22 +66,55 @@ void finish_small(T* data, std::size_t n, const Less& less) {
     }
 }
 
+// Return the maximal monotone prefix without changing the input. Delay
+// deciding the direction over equal elements (including NaNs and +/-0).
 template<class T, class Less>
-bool already_ordered(T* a, std::size_t m, const Less& less) {
+std::size_t run_length(const T* a, std::size_t n, const Less& less, bool& desc) {
+    desc = false;
     std::size_t i = 1;
-    while (i < m) {
+    for (; i < n; ++i) {
         if (less(a[i], a[i - 1])) {
-            for (++i; i < m; ++i) if (less(a[i - 1], a[i])) return false;
-            std::reverse(a, a + m);
-            return true;
+            desc = true;
+            for (++i; i < n && !less(a[i - 1], a[i]); ++i) {}
+            break;
         }
         if (less(a[i - 1], a[i])) {
-            for (++i; i < m; ++i) if (less(a[i], a[i - 1])) return false;
-            return true;
+            for (++i; i < n && !less(a[i], a[i - 1]); ++i) {}
+            break;
         }
-        ++i;
     }
+    return i;
+}
+
+template<class T, class Less>
+bool already_ordered(T* a, std::size_t m, const Less& less) {
+    bool desc;
+    if (run_length(a, m, less, desc) != m) return false;
+    if (desc) std::reverse(a, a + m);
     return true;
+}
+
+// A local 32-bit integer range with a span below 2^24 needs at most
+// three digits. Count all digits in one pass, then scatter from the least
+// significant digit upwards. Each scatter preserves the previous order.
+template<class T>
+void sort_local_bytes(T* a, T* other, std::size_t n, std::uint64_t minimum) {
+    const auto delta = [minimum](T x) {
+        return static_cast<std::uint32_t>(native_key{}(x) - minimum);
+    };
+    std::uint32_t low[256]{}, mid[256]{}, high[256]{};
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto d = delta(a[i]);
+        ++low[d & 255u];
+        ++mid[(d >> 8) & 255u];
+        ++high[d >> 16];
+    }
+    correct_positions(low, 256);
+    correct_positions(mid, 256);
+    correct_positions(high, 256);
+    for (std::size_t i = 0; i < n; ++i) other[low[delta(a[i]) & 255u]++] = a[i];
+    for (std::size_t i = 0; i < n; ++i) a[mid[(delta(other[i]) >> 8) & 255u]++] = other[i];
+    for (std::size_t i = 0; i < n; ++i) other[high[delta(a[i]) >> 16]++] = a[i];
 }
 
 // At entry a holds the input. At exit the sorted range is in other if
@@ -99,13 +133,29 @@ void rank_range(T* a, T* other, bool to_other, std::size_t m, int depth,
             budgeted_insertion(a, m, less, (std::min)(m / 8, std::size_t(64))))
             return finish();
     }
-    const auto slots = candidate_slots(m, opt);
+    const auto slots = range_slots<T, Key>(m, depth, opt);
     if (m < opt.small_sort || depth >= opt.max_depth || slots < 2) {
         fallback(a, a + m, less);
         return finish();
     }
+    if constexpr (std::is_same<Key, native_key>::value && std::is_floating_point<T>::value) {
+        // Local grouping can expose a small alphabet even when the input
+        // as a whole has many distinct values.
+        if (depth && m >= 512 && (a[0] == a[1] || a[0] == a[2] || a[1] == a[2]) &&
+            emit_repeated(a, to_other ? other : a, m, opt)) return;
+    }
     const auto p = make_projection(a, m, key, slots, opt.bucket_limit, opt.sample_size);
     if (p.constant) return finish();
+
+    if constexpr (std::is_same<Key, native_key>::value &&
+                  std::is_integral<T>::value && sizeof(T) == 4) {
+        if (depth && !opt.slot_load && opt.bucket_limit >= 256 && m >= 512 &&
+            !p.exact && p.span >= 65536 && p.span < (1u << 24)) {
+            sort_local_bytes(a, other, m, p.minimum);
+            if (!to_other) std::copy_n(other, m, a);
+            return;
+        }
+    }
 
     std::uint32_t local[256];
     std::unique_ptr<std::uint32_t[]> heap;
@@ -156,30 +206,38 @@ void rank_range(T* a, T* other, bool to_other, std::size_t m, int depth,
         if (!to_other) std::copy_n(other, m, a);
         return;
     }
-    std::size_t first = 0, copy_from = 0;
+    // Adjacent small groups are already ordered relative to one another.
+    // A single insertion pass cannot move an element across their boundaries.
+    const auto cutoff = (std::max)(opt.leaf_sort, std::size_t(2));
+    std::size_t start = 0;
+    const auto flush = [&](std::size_t end) {
+        if (end <= start) return;
+        if constexpr (std::is_same<Key, native_key>::value) {
+            finish_small(other + start, end - start, less);
+        }
+        if (!to_other) std::copy(other + start, other + end, a + start);
+    };
+    std::size_t first = 0;
     for (std::size_t b = 0; b < p.slots; ++b) {
         const std::size_t end = row[b];
         const auto len = end - first;
-        if (len > 1) {
-            if (len < opt.leaf_sort) {
-                finish_small(other + first, len, less);
-            } else {
-                if (!to_other && copy_from < first)
-                    std::copy(other + copy_from, other + first, a + copy_from);
-                if (len == m) {
-                    // Even a badly aliased sample must make progress.
-                    fallback(other, other + m, less);
-                    if (!to_other) std::copy_n(other, m, a);
-                    return;
-                }
-                rank_range(other + first, a + first, !to_other, len, depth + 1,
-                           key, less, fallback, opt, cache ? cache + first : nullptr);
-                copy_from = end;
+        if (len >= cutoff) {
+            flush(first);
+            if (len == m) {
+                fallback(other, other + m, less);
+                if (!to_other) std::copy_n(other, m, a);
+                return;
             }
+            rank_range(other + first, a + first, !to_other, len, depth + 1,
+                       key, less, fallback, opt, cache ? cache + first : nullptr);
+            start = end;
+        } else if constexpr (!std::is_same<Key, native_key>::value) {
+            // Do not add cross-group calls to a user-supplied key function.
+            if (len > 1) finish_small(other + first, len, less);
         }
         first = end;
     }
-    if (!to_other && copy_from < m) std::copy(other + copy_from, other + m, a + copy_from);
+    flush(m);
 }
 
 // Source-only advanced scheduler owns a vector scratch per active group.

@@ -170,9 +170,37 @@ inline unsigned choose_threads(std::size_t n) {
     return (hw > 12) ? 12 : hw;
 }
 
+// Use several input blocks per worker to reduce the wait for the last
+// counter or scatter task. Bound both the block size and the count matrix.
+inline unsigned input_blocks(std::size_t n, std::size_t slots, unsigned threads) {
+    const auto per_worker = n / threads;
+    if (per_worker >= 4 * 32768 && slots <= per_worker / 256)
+        return threads * 4;
+    return threads;
+}
+
+// A shared pool may have more workers than this call requested. Limit the
+// number of tasks running concurrently without binding blocks to workers.
+template<class Fn>
+void run_blocks(thread_pool& pool, unsigned threads, unsigned blocks, Fn fn) {
+    if (blocks == threads || pool.size() <= threads) {
+        pool.run(blocks, std::move(fn));
+        return;
+    }
+    std::atomic<unsigned> next{0};
+    pool.run(threads, [&](unsigned) {
+        for (;;) {
+            const auto b = next.fetch_add(1, std::memory_order_relaxed);
+            if (b >= blocks) break;
+            fn(b);
+        }
+    });
+}
+
 template <class T, class KeyFn, class LessFn, class Fallback>
 void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
-         const options& opt, const parallel_options& popt, Fallback fallback) {
+         const options& opt, const parallel_options& popt, Fallback fallback,
+         workspace<T>* scratch = nullptr) {
     if (n < 2) return;
 
     unsigned threads = popt.threads ? popt.threads : choose_threads(n);
@@ -182,13 +210,22 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
     if (threads > n) threads = static_cast<unsigned>(n);
 
     if (threads <= 1 || n < popt.min_n) {
-        detail::sort_impl(data, n, key, less, opt, fallback);
+        detail::sort_impl(data, n, key, less, opt, fallback, scratch);
         return;
     }
-    if (!detail::prepare(data, n, key, less, opt, fallback)) return;
+    if (!detail::prepare(data, n, key, less, opt, fallback, scratch)) return;
 
     std::size_t slots = popt.coarse_buckets
         ? popt.coarse_buckets : detail::automatic_coarse_buckets(n);
+    if constexpr (std::is_same<KeyFn, detail::native_key>::value) {
+        if (!popt.coarse_buckets) {
+            if constexpr (std::is_integral<T>::value && sizeof(T) == 4) {
+                if (n <= 256 * detail::local_slot_limit) slots = 256;
+            } else if constexpr (std::is_floating_point<T>::value) {
+                if (n >= 2048 * detail::local_slot_limit) slots = 2048;
+            }
+        }
+    }
     if (popt.max_buckets) slots = (std::min)(slots, popt.max_buckets);
     slots = (std::min)(n, slots);
     if (opt.max_depth <= 0 || slots < 2) {
@@ -202,13 +239,33 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
         pool = local_pool.get();
     }
 
+    const auto blocks = input_blocks(n, slots, threads);
     const auto boundary = [=](unsigned t) {
-        return static_cast<std::size_t>(static_cast<std::uint64_t>(n) * t / threads);
+        return static_cast<std::size_t>(static_cast<std::uint64_t>(n) * t / blocks);
     };
+    if constexpr (std::is_same<KeyFn, detail::native_key>::value && std::is_floating_point<T>::value) {
+        detail::repeated_values<T> dict;
+        if (n >= 4096 && dict.build(data, n, slots, opt.sample_size)) {
+            using row = typename detail::repeated_values<T>::row;
+            std::vector<row> counts(blocks, row{});
+            std::vector<unsigned char> ok(blocks);
+            run_blocks(*pool, threads, blocks, [&](unsigned t) {
+                const auto lo = boundary(t);
+                ok[t] = dict.count(data + lo, boundary(t + 1) - lo, counts[t]);
+            });
+            if (std::find(ok.begin(), ok.end(), 0) == ok.end() &&
+                dict.reduce(counts.data(), blocks)) {
+                run_blocks(*pool, threads, blocks, [&](unsigned t) {
+                    dict.write(data, boundary(t), boundary(t + 1));
+                });
+                return;
+            }
+        }
+    }
     auto p = detail::value_projection<T, KeyFn>(data, n, slots, opt.sample_size);
     if (!p.values.enabled) {
-        std::vector<detail::key_bounds> bounds(threads);
-        pool->run(threads, [&](unsigned t) {
+        std::vector<detail::key_bounds> bounds(blocks);
+        run_blocks(*pool, threads, blocks, [&](unsigned t) {
             const auto lo = boundary(t);
             bounds[t] = detail::measure_keys(data + lo, boundary(t + 1) - lo, key);
         });
@@ -222,14 +279,15 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
         slots = p.slots;
     }
 
-    std::unique_ptr<T[]> buffer;
-    std::unique_ptr<std::uint16_t[]> cache;
+    workspace<T> temporary;
+    auto& work = scratch ? *scratch : temporary;
+    std::uint16_t* cache = nullptr;
     if (opt.cache_bucket_index && slots <= 65536 &&
         !(p.exact && std::is_integral<T>::value && std::is_same<KeyFn, detail::native_key>::value))
-        cache.reset(new std::uint16_t[n]);
+        cache = detail::workspace_access::indices(work, n);
     std::vector<std::vector<std::uint32_t>> rows(
-        threads, std::vector<std::uint32_t>(slots, 0));
-    pool->run(threads, [&](unsigned t) {
+        blocks, std::vector<std::uint32_t>(slots, 0));
+    run_blocks(*pool, threads, blocks, [&](unsigned t) {
         const auto lo = boundary(t), hi = boundary(t + 1);
         auto* row = rows[t].data();
         detail::with_index<T>(p, key, [&](auto index) {
@@ -253,7 +311,7 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
                 for (const auto& row : rows) total += row[b];
                 ends[b] = total;
             }
-            pool->run(threads, [&](unsigned t) {
+            run_blocks(*pool, threads, blocks, [&](unsigned t) {
                 auto i = boundary(t);
                 const auto hi = boundary(t + 1);
                 auto it = std::upper_bound(ends.begin(), ends.end(), i);
@@ -288,8 +346,8 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
         fallback(data, data + n, less);
         return;
     }
-    buffer.reset(new T[n]);
-    pool->run(threads, [&](unsigned t) {
+    auto* buffer = detail::workspace_access::elements(work, n);
+    run_blocks(*pool, threads, blocks, [&](unsigned t) {
         const auto lo = boundary(t), hi = boundary(t + 1);
         auto* row = rows[t].data();
         if (cache) {
@@ -301,28 +359,30 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
         }
     });
     if (p.exact || largest == 1) {
-        pool->run(threads, [&](unsigned t) {
+        run_blocks(*pool, threads, blocks, [&](unsigned t) {
             const auto lo = boundary(t);
-            std::copy(buffer.get() + lo, buffer.get() + boundary(t + 1), data + lo);
+            std::copy(buffer + lo, buffer + boundary(t + 1), data + lo);
         });
         return;
     }
     // The last row holds all exclusive group ends, even for empty groups.
     const auto& ends = rows.back();
     auto group_opt = opt;
+    const auto local_limit = std::is_same<KeyFn, detail::native_key>::value && !opt.slot_load
+        ? detail::local_slot_limit : detail::automatic_local_buckets(n);
     group_opt.bucket_limit = popt.local_bucket_limit
-        ? popt.local_bucket_limit : (std::min)(opt.bucket_limit, detail::automatic_local_buckets(n));
+        ? popt.local_bucket_limit : (std::min)(opt.bucket_limit, local_limit);
     auto group = [&](std::size_t b) {
         const std::size_t lo = b ? ends[b - 1] : 0;
         const std::size_t len = ends[b] - lo;
         if (!len) return;
-        T* src = buffer.get() + lo;
+        T* src = buffer + lo;
         if (len < opt.leaf_sort) {
             detail::finish_small(src, len, less);
             std::copy_n(src, len, data + lo);
         } else {
             detail::rank_range(src, data + lo, true, len, 1, key, less, fallback,
-                               group_opt, cache ? cache.get() + lo : nullptr);
+                               group_opt, cache ? cache + lo : nullptr);
         }
     };
 
@@ -349,53 +409,64 @@ void run(T* data, std::size_t n, const KeyFn& key, const LessFn& less,
 
 template <class T, class Fallback = default_fallback>
 void parallel_sort(T* data, std::size_t n,
-                   const options& opt = {},
-                   const parallel_options& popt = {},
+                   const options& opt = {}, const parallel_options& popt = {},
                    Fallback fallback = Fallback{}) {
-    oblivone::detail::native_key key;
-    if constexpr (std::is_same<T, double>::value) {
-        auto less = [](const T& a, const T& b) {
-            return detail::less_double(a, b);
-        };
-        parallel_detail::run(data, n, key, less, opt, popt, fallback);
-    } else if constexpr (std::is_same<T, float>::value) {
-        auto less = [](const T& a, const T& b) {
-            return detail::less_float(a, b);
-        };
-        parallel_detail::run(data, n, key, less, opt, popt, fallback);
-    } else {
-        auto less = [&key](const T& a, const T& b) {
-            return key(a) < key(b);
-        };
-        parallel_detail::run(data, n, key, less, opt, popt, fallback);
-    }
+    parallel_detail::run(data, n, detail::native_key{}, detail::native_less{},
+                         opt, popt, fallback);
 }
 
 template <class T, class Fallback = default_fallback>
-void parallel_sort(std::vector<T>& values, const options& opt = {},
-                   const parallel_options& popt = {},
+void parallel_sort(std::vector<T>& values,
+                   const options& opt = {}, const parallel_options& popt = {},
                    Fallback fallback = Fallback{}) {
     parallel_sort(values.data(), values.size(), opt, popt, fallback);
 }
 
+template <class T, class Fallback = default_fallback>
+void parallel_sort(T* data, std::size_t n, workspace<T>& work,
+                   const options& opt = {}, const parallel_options& popt = {},
+                   Fallback fallback = Fallback{}) {
+    parallel_detail::run(data, n, detail::native_key{}, detail::native_less{},
+                         opt, popt, fallback, &work);
+}
+
+template <class T, class Fallback = default_fallback>
+void parallel_sort(std::vector<T>& values, workspace<T>& work,
+                   const options& opt = {}, const parallel_options& popt = {},
+                   Fallback fallback = Fallback{}) {
+    parallel_sort(values.data(), values.size(), work, opt, popt, fallback);
+}
+
 template <class T, class KeyFn, class Fallback = default_fallback>
 void parallel_sort_by(T* data, std::size_t n, KeyFn user_key,
-                      const options& opt = {},
-                      const parallel_options& popt = {},
+                      const options& opt = {}, const parallel_options& popt = {},
                       Fallback fallback = Fallback{}) {
-    auto key = [&user_key](const T& value) -> std::uint64_t {
-        return static_cast<std::uint64_t>(user_key(value));
-    };
+    detail::user_projection<KeyFn> key{user_key};
     auto less = [&key](const T& a, const T& b) { return key(a) < key(b); };
     parallel_detail::run(data, n, key, less, opt, popt, fallback);
 }
 
 template <class T, class KeyFn, class Fallback = default_fallback>
-void parallel_sort_by(std::vector<T>& values, KeyFn key,
-                      const options& opt = {},
-                      const parallel_options& popt = {},
+void parallel_sort_by(std::vector<T>& values, KeyFn user_key,
+                      const options& opt = {}, const parallel_options& popt = {},
                       Fallback fallback = Fallback{}) {
-    parallel_sort_by(values.data(), values.size(), key, opt, popt, fallback);
+    parallel_sort_by(values.data(), values.size(), user_key, opt, popt, fallback);
+}
+
+template <class T, class KeyFn, class Fallback = default_fallback>
+void parallel_sort_by(T* data, std::size_t n, KeyFn user_key, workspace<T>& work,
+                      const options& opt = {}, const parallel_options& popt = {},
+                      Fallback fallback = Fallback{}) {
+    detail::user_projection<KeyFn> key{user_key};
+    auto less = [&key](const T& a, const T& b) { return key(a) < key(b); };
+    parallel_detail::run(data, n, key, less, opt, popt, fallback, &work);
+}
+
+template <class T, class KeyFn, class Fallback = default_fallback>
+void parallel_sort_by(std::vector<T>& values, KeyFn user_key, workspace<T>& work,
+                      const options& opt = {}, const parallel_options& popt = {},
+                      Fallback fallback = Fallback{}) {
+    parallel_sort_by(values.data(), values.size(), user_key, work, opt, popt, fallback);
 }
 
 }  // namespace oblivone

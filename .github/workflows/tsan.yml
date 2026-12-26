@@ -27,14 +27,16 @@ jobs:
             -DOBLIVONE_BUILD_BENCHMARKS=OFF
 
       - name: build
-        run: cmake --build build-tsan -j2 --target test_parallel test_advanced test_positions test_regressions fuzz_parallel fuzz_advanced
+        run: cmake --build build-tsan -j2 --target test_parallel test_advanced test_positions test_regressions test_workspace test_local_ranges test_shortcuts fuzz_parallel fuzz_advanced
 
       - name: test
         env:
           TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
-        run: ctest --test-dir build-tsan -R '^(test_parallel|test_advanced|test_positions|test_regressions)$' --output-on-failure
+        run: ctest --test-dir build-tsan -R '^(test_parallel|test_advanced|test_positions|test_regressions|test_workspace|test_local_ranges|test_shortcuts)$' --output-on-failure
 
       - name: fuzz
         env:
           TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
-        run: ./build-tsan/fuzz_advanced 200 1
+        run: |
+          ./build-tsan/fuzz_parallel 200 1
+          ./build-tsan/fuzz_advanced 200 1

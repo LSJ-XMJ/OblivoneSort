@@ -1,5 +1,22 @@
 # Changelog
 
+## v3.1.0 — 2026-12-26
+
+- Add optional `workspace<T>` overloads of `sort`, `sort_by`, `parallel_sort`
+  and `parallel_sort_by` to retain element and index buffers across calls.
+  Two-run merges store the shorter run in the supplied workspace.
+- Split large parallel input ranges into more tasks while respecting the
+  requested thread count when using a shared pool.
+- Detect pairs of monotone runs and use rotation or merging when possible.
+- Validate repeated native floating-point values bit for bit before emitting
+  counts. Preserve sparse exceptions and write disjoint output intervals.
+- Process adjacent small numeric groups together. Use fixed-point projection
+  for native integers up to 32 bits and three byte passes for eligible
+  32-bit integer subranges. Retain the public options and buffer contract.
+- Add regression checks for rotations, sparse outliers, signed zeros, NaNs
+  and record identity. Check peak record counts and cover workspace reuse
+  and worker exceptions in the ThreadSanitizer job. Extend paired benchmarks with an optional seed.
+
 ## v3.0.0 — 2026-12-26
 
 - Compute monotone candidate positions and correct them with one reusable

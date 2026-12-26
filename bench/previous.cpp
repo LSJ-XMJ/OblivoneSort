@@ -1,4 +1,4 @@
-// Compile this translation unit only against the unmodified 2.0.1 headers.
+// Compile this translation unit only against the unmodified 3.0.0 headers.
 // Isolate all template instantiations from the current version.
 #define oblivone oblivone_previous
 #include <oblivone/parallel.hpp>
@@ -20,3 +20,6 @@ void previous(T* a, std::size_t n, unsigned threads) {
 }
 template void previous(double*, std::size_t, unsigned);
 template void previous(std::uint32_t*, std::size_t, unsigned);
+template void previous(float*, std::size_t, unsigned);
+template void previous(std::int32_t*, std::size_t, unsigned);
+template void previous(std::uint64_t*, std::size_t, unsigned);

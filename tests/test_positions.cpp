@@ -190,7 +190,7 @@ void anchors() {
 }
 }
 int main() {
-    expect(std::strcmp(oblivone::version, "3.0.0") == 0, "version");
+    expect(std::strcmp(oblivone::version, "3.1.0") == 0, "version");
     positions();
     dense<std::int64_t>(INT64_MIN);
     dense<std::int64_t>(INT64_MAX-102);

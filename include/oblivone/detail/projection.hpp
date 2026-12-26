@@ -21,6 +21,7 @@ struct projection {
     value_bucket_map upper;
     double split = 0;
     std::uint64_t minimum = 0;
+    std::uint64_t span = 0;
     double scale = 0;
     bool exact = false;
     bool constant = false;
@@ -39,6 +40,22 @@ inline std::size_t candidate_slots(std::size_t n, const options& opt) {
     auto target = 1 + (n - 1) / load;
     if (!opt.slot_load) target = (std::min)(target, std::size_t(1024));
     return (std::min)(target, limit);
+}
+
+inline constexpr std::size_t local_slot_limit = 4096;
+
+// Limit the number of simultaneous write streams for 32-bit integers.
+// Local passes can afford a denser table while their slices are small.
+template<class T, class Key>
+std::size_t range_slots(std::size_t n, int depth, const options& opt) {
+    if constexpr (std::is_same<Key, native_key>::value) {
+        if (!opt.slot_load) {
+            if (depth) return (std::min)({n, opt.bucket_limit, local_slot_limit});
+            if constexpr (std::is_integral<T>::value && sizeof(T) == 4)
+                return (std::min)(candidate_slots(n, opt), std::size_t(512));
+        }
+    }
+    return candidate_slots(n, opt);
 }
 
 // One point per stratum. Vary its offset to avoid locking onto one
@@ -152,6 +169,7 @@ inline projection key_projection(key_bounds range, std::size_t n,
         return out;
     }
     const std::uint64_t span = hi - lo;
+    out.span = span;
     if (span < (std::min)(exact_limit, n)) {
         out.slots = static_cast<std::size_t>(span) + 1;
         out.exact = true;
@@ -183,6 +201,19 @@ void with_index(const projection& p, const Key& key, Fn fn) {
         }
         if (p.values.enabled) {
             fn([&](const T& x) { return p.values.index(x); });
+            return;
+        }
+    }
+    if constexpr (std::is_same<Key, native_key>::value &&
+                  std::is_integral<T>::value && sizeof(T) <= 4) {
+        if (!p.exact) {
+            // For 0 <= d <= span, d * mul < slots * 2^32. Since a
+            // distributed range has at most UINT32_MAX elements, the
+            // product fits in uint64_t and its high half is a valid slot.
+            const auto mul = (std::uint64_t(p.slots) << 32) / (p.span + 1);
+            fn([&](const T& x) {
+                return static_cast<std::uint32_t>(((key(x) - p.minimum) * mul) >> 32);
+            });
             return;
         }
     }

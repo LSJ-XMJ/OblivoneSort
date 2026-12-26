@@ -63,25 +63,60 @@ int main(int argc, char** argv) {
     const auto repeat = argc > 3 ? std::atoi(argv[3]) : 5;
     const std::string filter = argc > 4 ? argv[4] : "all";
     const bool sweep = argc > 5 && std::string(argv[5]) == "sweep";
+    const auto seed = argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 424242ull;
     if (n < 2 || n > UINT32_MAX || !threads || repeat < 1) return 2;
     std::puts("version,pattern,n,threads,round,ms");
     const std::vector<std::string> names = {
         "random","outlier","normal","few","sorted","reverse","organ","runs",
         "sawtooth","near_0.1","near_1","near_5","push_front","push_back","equal",
-        "u32_permutation","u32_dense","u32_full","two_clusters"
+        "u32_permutation","u32_dense","u32_full","two_clusters",
+        "few_fraction","few_rare","few64","valley","fraction1024","discrete4096",
+        "f32_random","i32_full","u64_full","u32_range24","u32_range16","u32_clusters","u32_near"
     };
     bool matched = false;
     for (const auto& pattern : names) {
         if (filter != "all" && ("," + filter + ",").find("," + pattern + ",") == std::string::npos)
             continue;
         matched = true;
-        std::mt19937_64 rng(424242);
+        std::mt19937_64 rng(seed);
+        if (pattern == "f32_random") {
+            std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+            std::vector<float> v(n);
+            for (auto& x : v) x = uniform(rng);
+            measure(pattern, v, threads, repeat, sweep);
+            continue;
+        }
+        if (pattern == "i32_full") {
+            std::uniform_int_distribution<std::int32_t> full(INT32_MIN, INT32_MAX);
+            std::vector<std::int32_t> v(n);
+            for (auto& x : v) x = full(rng);
+            measure(pattern, v, threads, repeat, sweep);
+            continue;
+        }
+        if (pattern == "u64_full") {
+            std::vector<std::uint64_t> v(n);
+            for (auto& x : v) x = rng();
+            measure(pattern, v, threads, repeat, sweep);
+            continue;
+        }
         if (pattern.find("u32_") == 0) {
             std::vector<std::uint32_t> v(n);
             for (std::size_t i = 0; i < n; ++i) {
                 if (pattern == "u32_permutation") v[i] = static_cast<std::uint32_t>(i);
                 else if (pattern == "u32_dense") v[i] = static_cast<std::uint32_t>(rng() % 100);
+                else if (pattern == "u32_range24") v[i] = static_cast<std::uint32_t>(rng() & 0xffffff);
+                else if (pattern == "u32_range16") v[i] = static_cast<std::uint32_t>(rng() & 0xffff);
+                else if (pattern == "u32_clusters")
+                    v[i] = static_cast<std::uint32_t>((rng() & 0xffffff) + (i % 2 ? 0xff000000u : 0));
                 else v[i] = static_cast<std::uint32_t>(rng());
+            }
+            if (pattern == "u32_near") {
+                std::sort(v.begin(), v.end());
+                for (std::size_t j = 0; j < n / 100; ++j) {
+                    const auto x = rng() % n;
+                    const auto y = rng() % n;
+                    std::swap(v[x], v[y]);
+                }
             }
             if (pattern == "u32_permutation") std::shuffle(v.begin(), v.end(), rng);
             measure(pattern, v, threads, repeat, sweep);
@@ -92,6 +127,12 @@ int main(int argc, char** argv) {
         std::vector<double> v(n);
         for (std::size_t i = 0; i < n; ++i) {
             if (pattern == "few") v[i] = double(rng() % 10);
+            else if (pattern == "few_fraction") v[i] = (double(rng() % 7) - 3.) / 10.;
+            else if (pattern == "few_rare") v[i] = double(rng() % 10);
+            else if (pattern == "few64") v[i] = double(rng() % 64);
+            else if (pattern == "valley") v[i] = -double((std::min)(i, v.size()-i));
+            else if (pattern == "fraction1024") v[i] = double(rng() % 1024) / 10.;
+            else if (pattern == "discrete4096") v[i] = double(rng() % 4096);
             else if (pattern == "equal") v[i] = 1.;
             else if (pattern == "organ") v[i] = double((std::min)(i, v.size()-i));
             else if (pattern == "sawtooth") v[i] = double(i % 1000);
@@ -99,6 +140,7 @@ int main(int argc, char** argv) {
             else if (pattern == "two_clusters") v[i] = uniform(rng) + (i % 2 ? 1.e6 : -1.e6);
             else v[i] = uniform(rng);
         }
+        if (pattern == "few_rare") v.back() = 0.0001;
         if (pattern == "outlier") v.back() = 1.e6;
         if (pattern == "runs") {
             for (std::size_t i = 0; i < v.size(); i += 1024)

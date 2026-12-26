@@ -9,7 +9,8 @@
 int main() {
     std::vector<int> a(8192);
     for (int i=0; i<8192; ++i) a[i] = (193*i) % 8192;
-    oblivone::sort(a);
+    oblivone::workspace<int> work;
+    oblivone::sort(a, work);
     for (int i=0; i<8192; ++i) if (a[i] != i) return 1;
-    return std::strcmp(oblivone::version, "3.0.0") != 0;
+    return std::strcmp(oblivone::version, "3.1.0") != 0;
 }
